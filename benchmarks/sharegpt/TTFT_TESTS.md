@@ -6,13 +6,13 @@
 
 ## 1. 复算已发布的数据
 
-[recompute.py](../../results/short-ttft-8rps/recompute.py) 使用 Python 3.10+ 标准库，离线核对 30 次独立加载、18,000 次计时请求和 48 × 43 个布局统计。输入来自仓库中的匿名记录，脚本检查校验和并比对 [summary.csv](../../results/short-ttft-8rps/summary.csv)、[loads.csv](../../results/short-ttft-8rps/loads.csv) 和 [layouts.csv](../../results/short-ttft-8rps/layouts.csv)。
+[recompute.py](../../results/short-ttft-8rps/recompute.py) 使用 Python 3.10+ 标准库，离线核对 36 次独立加载、21,600 次计时请求和 48 × 43 个布局统计。输入来自仓库中的匿名记录，脚本检查校验和并比对 [summary.csv](../../results/short-ttft-8rps/summary.csv)、[loads.csv](../../results/short-ttft-8rps/loads.csv)、[layouts.csv](../../results/short-ttft-8rps/layouts.csv) 以及[自适应分块的独立汇总和配对记录](../../results/short-ttft-8rps/adaptive-prefill/README.md)。
 
 ```bash
 python3 results/short-ttft-8rps/recompute.py
 ```
 
-同一阶段在不同实验系列中有独立的对照。复核首页看 `main`，核对 Prefill 布局看 `prefill`，核对 Decode EP 看 `decode`。后两组都没有计入首页的 40.15% → 89.94%。
+同一阶段在不同实验系列中有独立的对照。复核首页看 `main`，核对 Prefill 布局看 `prefill`，核对 Decode EP 看 `decode`。自适应分块单独比较 `fixed` 和 `adaptive`，共 6 次加载、3,600 次计时请求。首页的 40.15% → 89.94% 只使用 `main`。
 
 ## 2. 在 CPU 上检查计划和实现
 

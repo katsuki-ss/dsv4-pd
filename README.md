@@ -6,7 +6,7 @@
 
 **短请求达标率从 40.15% 升至 89.94%，TTFT P95 从 770.6 降至 358.2 ms（−53.5%）。** 整体完成吞吐提升 2.0%，每秒达标请求数提升 41.4%。五个阶段的长请求全部达标，最终仍有 96 次短请求超标。
 
-[分步实验与 EP 选型](results/SHORT_TTFT.md) · [脱敏数据与复算](results/short-ttft-8rps/README.md) · [测试脚本与命令](benchmarks/sharegpt/TTFT_TESTS.md) · [环境与权重](#环境与权重)
+[分步实验与 EP 选型](results/SHORT_TTFT.md) · [自适应分块对照](results/short-ttft-8rps/adaptive-prefill/README.md) · [脱敏数据与复算](results/short-ttft-8rps/README.md) · [测试脚本与命令](benchmarks/sharegpt/TTFT_TESTS.md) · [环境与权重](#环境与权重)
 
 ## 五阶段实测
 
@@ -30,9 +30,13 @@
 | 长输入 | 71 | E2E ≤ 4.5 s | 2,471.6 → 1,839.6 ms | 426/426 |
 | 长输出 | 70 | E2E ≤ 12 s | 2,262.8 → 1,506.3 ms | 420/420 |
 
+### 自适应分块能否进一步提高短请求达标率？
+
+在独立的[原生自适应 Chunked Prefill 对照](results/short-ttft-8rps/adaptive-prefill/README.md)中，两组均沿用⑤，每个 Prefill 实例的单步总预算保持 2,048 token。仅在实验组按并发请求数调整单请求分块上限。同期重测的基线为 **856/954**，开启后为 **855/954**。三次配对分别多达标 5 次、少达标 3 次、少达标 3 次。短请求 TTFT P95 均值从 368.7 降至 363.8 ms，但达标吞吐从 7.286 降至 7.266 req/s。该负载下保留⑤的原配置。
+
 ## 测试脚本
 
-在仓库根目录用 Python 3.10+ 运行第一条命令即可离线验证 18,000 次正式计时和 2,064 组布局估算。第二条命令只输出第五阶段的启动计划。两条命令均不占用 GPU。
+在仓库根目录用 Python 3.10+ 运行第一条命令即可离线验证 21,600 次正式计时（五阶段与 EP 对照 18,000 次，自适应分块对照 3,600 次）和 2,064 组布局估算。第二条命令只输出第五阶段的启动计划。两条命令均不占用 GPU。
 
 ```bash
 python3 results/short-ttft-8rps/recompute.py

@@ -1,6 +1,6 @@
 # 8 req/s 混合负载的逐请求复核
 
-[阶段汇总](summary.csv) · [30 次独立加载](loads.csv) · [专家布局估算](layouts.csv) · [复算脚本](recompute.py)
+[五阶段与 EP 汇总](summary.csv) · [原实验 30 次加载](loads.csv) · [自适应分块 6 次加载](adaptive-prefill/README.md) · [专家布局估算](layouts.csv) · [复算脚本](recompute.py)
 
 在仓库根目录运行以下命令即可离线复核。只需 Python 3.10 或更新版本的标准库。
 
@@ -8,17 +8,18 @@
 python results/short-ttft-8rps/recompute.py
 ```
 
-脚本检查两份压缩数据的 SHA-256、回放顺序、样本数和到达计划，重新计算 18,000 次正式请求与 2,064 组布局数据，再逐项对比三个 CSV。默认只读，追加 `--write` 可重建三个汇总文件。此过程不启动推理服务，也不需要模型或原始对话。
+脚本检查三份压缩数据的 SHA-256、回放顺序、样本数和到达计划，重新计算五阶段与 EP 对照的 18,000 次正式请求、自适应分块的 3,600 次正式请求与 2,064 组布局数据，再逐项对比六个 CSV。默认只读，追加 `--write` 可重建六个汇总文件。此过程不启动推理服务，也不需要模型或原始对话。
 
 ## 对照该看哪两行
 
-`series` 决定同期对照范围，`stage` 表示配置。相同阶段可能在不同批次重新加载。
+`series` 标记实验系列，`stage` 表示基础配置。相同阶段可能在不同批次重新加载。
 
 | series | 阶段与变量 | 各阶段短请求达标次数（每组 954 次） |
 |---|---|---|
 | `main` | ① 双轮询 → ② Prefill 预算 2,048 → ③ Prefill 按预计完成时间路由 → ④ Decode 选最少在途 → ⑤ Triton 内核 | 383 → 750 → 784 → 854 → 858 |
 | `prefill` | ⑤ TP 对照 → ⑥ Prefill 默认 EP → ⑦ Prefill 共激活布局，Decode 均为 TP | 865 → 854 → 858 |
 | `decode` | ⑦ 固定 Prefill 共激活布局、Decode TP → ⑧ 仅切换 Decode 为默认 EP | 829 → 827 |
+| `fixed` / `adaptive` | [⑤ 同期复测 → ⑤ 仅开启 Prefill 自适应分块](adaptive-prefill/README.md) | 856 → 855 |
 
 例如，Decode EP 的影响要比较 `decode` 组内的⑦和⑧。两组全体 TPOT P95 分别为 10.034 和 10.879 ms，增加 8.42%。同为⑦的 `prefill` 组结果只用于分析 Prefill 布局。
 

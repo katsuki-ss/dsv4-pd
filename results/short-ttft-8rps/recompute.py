@@ -12,11 +12,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SERIES = {"main": (1, 2, 3, 4, 5), "prefill": (5, 6, 7), "decode": (7, 8)}
+# A separate replay of the stage 5 configuration. Never pool it with main/5.
+CHUNK_SERIES = {"fixed": (5,), "adaptive": (5,)}
+CHUNK_DATA = "adaptive-prefill/timings.csv.gz"
 SLO_MS = {"short": 300, "long_input": 4500, "long_output": 12000}
 SCHEDULE_SHA256 = "410e60b4518de32247f6bd1ab4fc506cf6ef67a05c2a3542bce101947fddba5c"
 INPUT_SHA256 = {
     "timings.csv.gz": "4705891f6133b61653015f67eae41e17853537f9f6feaecb989639aa3be9b110",
     "holdout.csv.gz": "8e700b9c5e7021e39ab51f12d9ea82f34fb2523ef7d47bf15d4b9a71f646fe0c",
+    CHUNK_DATA: "80c0ae9b328c4932bc32aadb76ded590f42a0cfb49f4f186455ec5199ff6c8be",
 }
 
 
@@ -62,15 +66,21 @@ def schedule():
     return rows
 
 
-def timings(trace):
+def timings(trace, filename="timings.csv.gz", experiments=SERIES):
     groups = defaultdict(list)
-    for r in archived("timings.csv.gz"):
+    for r in archived(filename):
         for k in ("stage", "load", "round", "slot", "uncached_tokens", "both_busy", "decode_inflight"):
             r[k] = int(r[k])
         for k in ("actual_s", "prefill_ms", "decode_queue_ms", "ttft_ms", "tpot_ms", "e2e_ms"):
             r[k] = float(r[k])
             check(math.isfinite(r[k]) and r[k] >= 0, k)
+        check(0 <= r["slot"] < len(trace), "request slot")
         spec = trace[r["slot"]]
+        if filename == CHUNK_DATA:
+            first, last = float(r["first_token_ms"]), float(r["last_token_ms"])
+            check(0 <= first <= last <= r["e2e_ms"], "token event order")
+            check(math.isclose((last - first) / (spec["m"] - 1), r["tpot_ms"],
+                               abs_tol=1e-9), "per-request TPOT")
         check(0 <= r["uncached_tokens"] <= spec["n"], "cache count")
         check(-0.005 <= r["actual_s"] - spec["planned"] <= 0.250, "dispatch lag")
         check(r["prefill_ms"] <= r["ttft_ms"] <= r["e2e_ms"], "timing order")
@@ -79,7 +89,7 @@ def timings(trace):
         elapsed = r["ttft_ms"] if r["kind"] == "short" else r["e2e_ms"]
         r["met"] = elapsed <= SLO_MS[r["kind"]]
         groups[r["series"], r["stage"], r["load"]].append(r)
-    keys = [(name, s, t) for name in SERIES for s in SERIES[name] for t in (1, 2, 3)]
+    keys = [(name, s, t) for name, stages in experiments.items() for s in stages for t in (1, 2, 3)]
     check(list(groups) == keys, "missing or unexpected configuration")
     return groups
 
@@ -128,8 +138,8 @@ def measure(key, rows, output_tokens):
     )
 
 
-def summarize(loads):
-    for series, stages in SERIES.items():
+def summarize(loads, experiments=SERIES):
+    for series, stages in experiments.items():
         for stage in stages:
             group = [r for r in loads if (r["series"], r["stage"]) == (series, stage)]
             agg = dict(series=series, stage=stage)
@@ -143,6 +153,23 @@ def summarize(loads):
                     agg[k] = stats.mean(values)
                     agg[k + "_sd"] = stats.stdev(values)
             yield agg
+
+
+def chunk_pairs(groups):
+    """Align the two runs by load, measured round and slot, not completion order."""
+    for trial in (1, 2, 3):
+        baseline = groups["fixed", 5, trial]
+        candidate = groups["adaptive", 5, trial]
+        gain = loss = total = 0
+        for a, b in zip(baseline, candidate, strict=True):
+            check((a["round"], a["slot"]) == (b["round"], b["slot"]), "pair mismatch")
+            if a["kind"] == "short":
+                total += 1
+                gain += not a["met"] and b["met"]
+                loss += a["met"] and not b["met"]
+        check(total == 318, "short request count")
+        yield dict(load=trial, short_count=total, gain=gain, loss=loss, net=gain-loss)
+
 
 def holdout():
     rows = [{k: int(v) for k, v in r.items()} for r in archived("holdout.csv.gz")]
@@ -178,7 +205,7 @@ def compare(name, rows, write):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write", action="store_true", help="regenerate the three output CSVs")
+    parser.add_argument("--write", action="store_true", help="regenerate the output CSVs")
     args = parser.parse_args()
     trace = schedule()
     output_tokens = sum(r["m"] for r in trace)
@@ -188,15 +215,24 @@ def main():
     compare("loads.csv", loads, args.write)
     compare("summary.csv", stages, args.write)
     compare("layouts.csv", layouts, args.write)
+    chunks = timings(trace, CHUNK_DATA, CHUNK_SERIES)
+    chunk_loads = [measure(k, r, output_tokens) for k, r in chunks.items()]
+    chunk_stats = list(summarize(chunk_loads, CHUNK_SERIES))
+    pairs = list(chunk_pairs(chunks))
+    compare("adaptive-prefill/loads.csv", chunk_loads, args.write)
+    compare("adaptive-prefill/summary.csv", chunk_stats, args.write)
+    compare("adaptive-prefill/pairs.csv", pairs, args.write)
     print("\nseries   stage   short   TTFT95  TPOT95   long-in  long-out  done/s  good/s")
-    for r in stages:
+    for r in stages + chunk_stats:
         print("{series:8} {stage:3}  {short_met:4}/954 {short_ttft_p95_ms:7.1f} "
               "{tpot_p95_ms:7.3f}  {long_input_e2e_p95_ms:8.1f} {long_output_e2e_p95_ms:8.1f} "
               "{completion_rps:7.3f} {goodput_rps:7.3f}".format(**r))
     for r in layouts:
         print("{layout}: assignment skew {pairs_skew_pct:.2f}%, "
               "estimated block skew {blocks_skew_pct:.2f}%".format(**r))
-    print("OK: 18,000 timed requests, 30 loads, 2,064 holdout sample-layer pairs")
+    print("Adaptive Prefill: +{} / -{} short requests meeting the SLO".format(
+        sum(p["gain"] for p in pairs), sum(p["loss"] for p in pairs)))
+    print("OK: 21,600 timed requests, 36 loads, 2,064 holdout sample-layer pairs")
 
 
 if __name__ == "__main__":
