@@ -13,7 +13,7 @@ B 从同一份 ShareGPT V3 语料中排除 A 的来源行，以固定种子 `202
 
 四种负载沿用 A 的到达时间和逐条输出预算，按 **6 req/s** 开环发送，每条生成 **4–128 token**，每轮共 **18,590 token**。请求使用语料中的既有历史，后续轮次按计划发出，前一轮生成的回答不写回输入。实验只测服务性能。
 
-仅核对已发布的结果时，可在仓库根目录运行 `python3 benchmarks/sharegpt/verify_mxfp4_results.py`，从[匿名计时记录](../../results/mxfp4/)重新计算各组指标。无需下载语料、权重或启动推理。
+本页的阶段编号对应 [6 req/s 路由与缓存对照](README.md)中的可选实验 A，与首页 8 req/s 的九组配置分开统计。若本地已有这套对照的匿名导出文件 `workloads.csv`、`rounds.csv` 和 `timings.csv.gz`，可运行 `python3 benchmarks/sharegpt/verify_mxfp4_results.py --input-dir "$EXPORT_DIR"` 离线复算。
 
 ## 重建请求清单
 

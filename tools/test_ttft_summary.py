@@ -18,18 +18,22 @@ from replay_bench import save
 def workload():
     # Only public lengths and opaque hashes. No token IDs or corpus are needed.
     data = json.loads((HERE / "selection.json").read_bytes())
-    with (ROOT / "results/mxfp4/workloads.csv").open(encoding="utf-8", newline="") as f:
-        schedule = [r for r in csv.DictReader(f) if r["scenario"] == "A"]
+    with (ROOT / "results/short-ttft-8rps/workload.csv").open(encoding="utf-8", newline="") as f:
+        schedule = list(csv.DictReader(f))
     for (idx, *values), sample in zip(data["requests"], schedule, strict=True):
         keys = [k for k in data["layouts"][idx] if k not in ("ids", "source_id")]
         row = dict(zip(keys, values, strict=True))
-        row.update(offset_s=row["offset_s"] * .75, prompt_tokens=int(sample["prompt_tokens"]),
-                   planned_output=row["output"])
+        if (row["index"], row["kind"], row["output"], row["offset_s"] * .75) != (
+                int(sample["index"]), sample["kind"], int(sample["output_tokens"]), float(sample["offset_s"])):
+            raise ValueError("Public workload and frozen selection differ")
+        row.update(offset_s=float(sample["offset_s"]), prompt_tokens=int(sample["prompt_tokens"]),
+                   planned_output=int(sample["output_tokens"]))
         yield {k: row[k] for k in summary.FIELDS}
 
 
 def receipt(stage, load, repeat):
     salt = sha256(f"{stage}-{load}-{repeat}".encode()).hexdigest()[:32]
+    stage = int(ttft.stage_id(stage)[0])
     policy = "round_robin" if stage < 3 else "least_inflight"
     decode = "round_robin" if stage < 4 else "least_inflight"
     cfg = dict(routing_policy=policy, decode_route=decode, prefill_prefix_aware=stage >= 3,
@@ -42,16 +46,16 @@ def receipt(stage, load, repeat):
                  "x-prefill-replica": str(21001 + i % 2), "x-decode-replica": str(21003 + i % 2),
                  "x-kv-blocks": "1"}
         count = spec["planned_output"]
-        ttft = (2500, 300, 310)[repeat] + load - 1
+        ttft_ms = (2500, 300, 310)[repeat] + load - 1
         # The first ID arrives before the first visible text. A final stream
         # trailer arrives after the last ID. Only token ID events define TPOT.
-        first = ttft - 1
+        first = ttft_ms - 1
         last = first + (count - 1) * 10
         e2e = last + 2
         send = 50.0 + spec["offset_s"]
         requests.append(dict(**spec, request_id=rid, route=route, http=200, error=None,
                              finish="length", received_done=True, sent=send, done=send + e2e / 1000,
-                             actual_offset_s=spec["offset_s"], ttft_ms=ttft, e2e_ms=e2e, output_tokens=count,
+                             actual_offset_s=spec["offset_s"], ttft_ms=ttft_ms, e2e_ms=e2e, output_tokens=count,
                              usage=dict(prompt_tokens=spec["prompt_tokens"], completion_tokens=count),
                              token_events=[[first, 1], [last, count - 1]], first_token_ms=first,
                              server_metrics=dict(queue_time_ms=25)))
@@ -96,16 +100,40 @@ class TestSummary(unittest.TestCase):
             self.assertAlmostEqual(values["goodput_rps"], (159 + 142 + 140) / duration)
             with self.assertRaisesRegex(ValueError, "duplicate stage"):
                 summary.report(root, [3, 3], 3)
+            with self.assertRaisesRegex(ValueError, "duplicate stage"):
+                summary.report(root, ["2a", 2], 3)
             (first / "DONE").unlink()
             with self.assertRaisesRegex(ValueError, "missing DONE"):
                 summary.report(root, [3], 1)
 
     def test_all_plans(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for stage in range(1, 9):
+            for stage in ttft.STAGES:
                 folder = fleet(Path(tmp), stage, 1)
                 flags, ports = summary.fleet_config(folder, stage)
                 summary.check_round(receipt(stage, 1, 0), 0, flags, ports, set())
+
+    def test_reject_stale_decode_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = fleet(Path(tmp), "2B", 1)
+            path = folder / "fleet.json"
+            data = summary.read(path)
+            args = next(w["argv"] for w in data["services"] if w["name"] == "decode2")
+            for obj, key, value in [
+                (data["flags"], "decode_limit", 4),
+                (args, args.index("--max-num-seqs") + 1, "4"),
+                (args, args.index("--compilation-config") + 1, json.dumps(dict(
+                    cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[1, 2, 3, 4],
+                    max_cudagraph_capture_size=4))),
+                (args, args.index("--custom-histogram-buckets") + 1, "{}"),
+            ]:
+                with self.subTest(key=key):
+                    old = obj[key]
+                    obj[key] = value
+                    save(path, data)
+                    with self.assertRaisesRegex(ValueError, "unexpected"):
+                        summary.fleet_config(folder, "2B")
+                    obj[key] = old
 
     def test_reject_inconsistent_receipts(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -13,7 +13,7 @@
 
 ## 复现 MXFP4 专家 H16 实验
 
-本次四组对照使用原生 FlashMLA，每次独立加载后以三道锚点题预热，每个长度各一道，继而按冻结顺序串行回放 540 题。用两个终端，先在第一个终端从仓库根目录运行 `python launch.py`；等网关就绪，再在第二个终端执行以下命令。
+下面的对照使用原生 FlashMLA，每次独立加载后以三道锚点题预热，每个长度各一道，继而按冻结顺序串行回放 540 题。先在第一个终端从仓库根目录运行 `python launch.py`。等网关就绪，再在第二个终端执行以下命令。
 
 ```bash
 ARM=mx
@@ -30,7 +30,7 @@ python benchmarks/retrieval/format_client.py \
 python benchmarks/retrieval/format_report.py --captures runs/format-longqa/mx runs/format-longqa/mxh16
 ```
 
-四组实测附逐题合成答案及请求时延，可在 CPU 上重算。 [模型与结果](../../results/FORMAT_LONGQA.md)
+若本地已有 MXFP4、NVFP4 各自开启和关闭 H16 的四组答题表，可用 `python benchmarks/retrieval/format_report.py --answers "$ANSWERS_CSV_GZ"` 在 CPU 上复算。
 
 ## 对已经运行的网关发请求
 
@@ -66,7 +66,7 @@ python benchmarks/retrieval/study.py --schedule full --run runs/quality-full \
 
 - `indexer-abba` 依次为 off1、on1、on2、off2，用 4 次独立加载检验索引器 H128。
 - `full` 在上述 4 次之后依次增加 moe1、out1、all1、all2、out2、moe2、off3，共 11 次。moe 表示路由专家下投影前，out 表示注意力输出投影前，all 同时启用三处变换。
-- 完整回放后会自动分析。已有回执可单独运行 `analyze.py --run runs/quality-full`（前四次）或 `multi_analysis.py --run runs/quality-full`（全部十一次），脚本路径均位于 `benchmarks/retrieval/`。全量报告包含两个时期的配对差值、按长度和位置分层的 bootstrap 区间，以及四项主要比较的多重比较校正区间。已归档的 NVFP4 版本在 11 次加载中取得 6,534 份答题回执，涉及 594 道不同题目。不同服务加载仍可能产生不同答案。
+- 完整回放后会自动分析。已有回执可单独运行 `analyze.py --run runs/quality-full`（前四次）或 `multi_analysis.py --run runs/quality-full`（全部十一次），脚本路径均位于 `benchmarks/retrieval/`。全量报告包含两个时期的配对差值、按长度和位置分层的 bootstrap 区间，以及四项主要比较的多重比较校正区间。不同服务加载仍可能产生不同答案。
 
 ## 在 CPU 重建 540 道题
 

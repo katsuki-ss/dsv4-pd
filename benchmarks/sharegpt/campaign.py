@@ -50,6 +50,6 @@ if __name__ == "__main__":
     p.add_argument("--port", type=int, default=25320)
     selection = p.add_mutually_exclusive_group()
     selection.add_argument("--stages", nargs="+", choices=ALL_STAGES, default=STAGES + ["prefix-triton"])
-    selection.add_argument("--mxfp4", action="store_true", help="Replay the eight stages in results/MXFP4.md")
+    selection.add_argument("--mxfp4", action="store_true", help="Replay the eight routing and cache stages at 6 req/s")
     p.add_argument("--resume", action="store_true", help="Skip completed and released stages in this run.")
     main(p.parse_args())

@@ -1,6 +1,6 @@
 # Prefill 的 MoE 专家布局实验
 
-本目录保存 [8 req/s 对照实验](../../results/SHORT_TTFT.md)中实际使用的 [布局生成器](build_layout.py)、[冻结布局](layout.json) 和 [vLLM 加载扩展](coact_worker.py)。适用于 DeepSeek-V4-Flash MXFP4、vLLM `4ba787ec` 和 Marlin W4A16。每个 Prefill 实例独立使用两张卡，Attention 保持 TP=2。
+[8 req/s 对照实验](../../results/SHORT_TTFT.md)的⑦、⑧通过 [vLLM 加载扩展](coact_worker.py)复用预先生成的[冻结布局](layout.json)。本目录也提供[布局生成器](build_layout.py)。适用于 DeepSeek-V4-Flash MXFP4、vLLM `4ba787ec` 和 Marlin W4A16。每个 Prefill 实例独立使用两张卡，Attention 保持 TP=2。
 
 | 阶段 | Prefill 路由专家 | Decode 路由专家 |
 |---|---|---|
@@ -13,7 +13,9 @@
 
 ## 结果与适用范围
 
-固定 48 条留出输入的逻辑路由，分别套用⑥和⑦的布局。每条输入在每层的命中偏差为 `|N0 − N1| / (N0 + N1)`，其中 N0 和 N1 分别是两卡承接的 token 与专家配对数。对 48 × 43 个样本与层的组合等权取平均，偏差从 **13.18% 降至 8.73%**。这是离线估算。300 条混合请求回放中，⑦相对同期⑤未能稳定提高短请求达标率。另一次⑦与⑧的同期对照中，Decode 打开 EP 后 TPOT P95 上升 8.42%。因此该负载采用⑤。
+在[同一批九组对照](../../results/SHORT_TTFT.md)中，每组独立加载 3 次，每次预热 1 轮、计时 2 轮。⑤至⑧每组均计时 954 次短请求，其中 TTFT ≤300 ms 的分别有 **863、862、843、819** 次。保持⑦的 Prefill 布局，在⑧中启用 Decode EP 后，全体请求的 TPOT P95 从 **10.166 升至 10.997 ms（+8.17%）**。这里先按每次加载的 600 条计时记录求 P95，再对 3 次加载取平均。这一负载下保留⑤的双阶段 TP=2。
+
+布局拟合时可用独立留出输入估计负载偏差。每条输入在每层的命中偏差为 `|N0 − N1| / (N0 + N1)`，N0 和 N1 分别是两卡承接的 token 与专家配对数。该离线指标用于比较专家分布，实际延迟仍需通过服务回放测量。
 
 ## 本地检查
 

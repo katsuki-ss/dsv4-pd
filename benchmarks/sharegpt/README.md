@@ -1,14 +1,14 @@
 # ShareGPT V3 性能回放
 
-本仓库首页的 **8 req/s 五阶段与 EP 对照**使用[独立测试入口](TTFT_TESTS.md)。参见[逐步结果](../../results/SHORT_TTFT.md)和[脱敏记录](../../results/short-ttft-8rps/README.md)。两组实验都使用下面的 300 条冻结清单，8 req/s 回放会将计划到达偏移乘 0.75。
+首页的 **8 req/s 九组对照**使用同一份 300 条请求清单，将 6 req/s 的计划到达偏移乘以 0.75，保留请求顺序、输入与输出预算。每组独立加载 3 次，每次预热 1 轮、计时 2 轮。九组合计 16,200 次计时，其中每组有 954 次短请求。查看[逐步结果](../../results/SHORT_TTFT.md)和[脱敏记录与离线复算](../../results/short-ttft-8rps/README.md)。
 
-[早期 6 req/s MXFP4 实验](../../results/MXFP4.md)使用同一批混合请求逐步比较八个阶段。另有[十轮会话和强制换副本对照](MULTITURN.md)。复算已发布的 10,200 条记录只需 Python 3.9+ 标准库，无需下载语料或模型。
+要复现实验，请先按下文准备清单，再按[九组测试说明](TTFT_TESTS.md)运行。以下命令只查看启动计划，无需权重和 GPU。
 
 ```bash
-python3 benchmarks/sharegpt/verify_mxfp4_results.py
+python3 benchmarks/sharegpt/ttft.py --series main --dry-run
 ```
 
-要重新运行推理，请在 Linux 上按[根目录说明](../../README.md)配置 Python 3.12、vLLM 与官方 MXFP4 权重，按[内核说明](../../kernels/README.md)构建 Triton 所需的 C 扩展。以下命令均从仓库根目录执行。八个阶段使用 8 张空闲 H20-3e，2P+2D，每实例两张 GPU。
+运行推理需要 8 张空闲 H20-3e，2P+2D，每实例两张 GPU。请在 Linux 上按[根目录说明](../../README.md)配置 Python 3.12、vLLM 与官方 MXFP4 权重，按[内核说明](../../kernels/README.md)构建 Triton 所需的 C 扩展。所有命令均从仓库根目录执行。
 
 ## 准备同一份 300 条请求
 
@@ -38,9 +38,9 @@ curl -fL 'https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfilte
   --output "$RUN_DIR/manifest.json.gz"
 ```
 
-## 回放 MXFP4 八个阶段
+## 可选实验 A · 6 req/s 路由与缓存对照
 
-以下命令仅用于 6 req/s 历史对照。
+以下两套可选实验使用独立的配置编号和统计口径。首页九组对照只需使用上面的 `ttft.py` 入口。
 
 可先用 `python3 tools/test_mxfp4_stages.py` 在 CPU 上核对八组计划与无效参数处理。下方第一条命令只查看⑧的启动计划，无需权重或 GPU。第二条命令会依次启动八组服务，共 24 轮，每组先预热一轮再计时两轮。请使用空闲 GPU 和端口。将 `--mxfp4` 替换为 `--stages ep-fixed-triton ep-fixed-triton-selective` 可只测⑥和⑧。
 
@@ -75,9 +75,9 @@ done
   --output "$RUN_DIR/mx/summary.json" "${args[@]}"
 ```
 
-## 历史七配置流程
+## 可选实验 B · 6 req/s 长输入限流与共享缓存
 
-以下保留早期长输入限流与共享缓存的对照设计。为兼容已有命令，省略 `--mxfp4` 和 `--stages` 时仍选择此流程。它们选择的是回放步骤，权重版本由所在分支和启动环境决定。已公开的[历史七组记录](../../results/PERFORMANCE.md)使用 NVIDIA NVFP4，本分支默认加载 MXFP4。
+省略 `--mxfp4` 和 `--stages` 时，`campaign.py` 默认选择此流程。这两个参数控制回放步骤，权重版本由所在分支和启动环境决定。本分支默认加载 MXFP4。
 
 以下为整套测试，一共 21 轮，每轮 300 条请求。脚本启动前检查指定 GPU 和端口，按阶段独占资源。每阶段使用独立的服务进程，运行一轮预热和两轮计时，释放服务后进入下一阶段。可先用 `stage.py prefix-triton --dry-run` 查看启动计划，该命令无需权重或 GPU。Triton 两种配置都会先进行数值校验，准备所需样例和原生扩展的方法见 [内核说明](../../kernels/README.md)。
 
@@ -106,15 +106,7 @@ done
   --output "$RUN_DIR/smoke"
 ```
 
-## 无 GPU 核验 NVFP4 历史结果
-
-仓库附带七种配置、两轮计时的全部 4,200 行请求时长。以下命令只需 Python 标准库，按类别重新计算达标数、Goodput、TTFT P95、TPOT P95 和 E2E P95，并校验 JSON 中的逐轮/合并结果与 Markdown 主表。
-
-```bash
-python3 benchmarks/sharegpt/public_timings.py check
-```
-
-## 历史七配置的审计与汇总
+### 汇总可选实验 B
 
 `seq_summary.py` 校验请求、模型、GPU 服务配置、缓存隔离、调度条件和 NIXL 计数，并在两轮计时中按请求身份配对。下面两条命令分别生成六阶段累加结果，以及轮询、前缀路由与单独加入 Triton 的分支结果。两组汇总均使用同一份冻结输入，且排除预热轮。
 
@@ -133,6 +125,15 @@ python3 benchmarks/sharegpt/public_timings.py check
 ```
 
 最后一条命令使用实际运行的模型和 vLLM revision，导出可公开的指标、各轮分子分母、配对换卡结果和收据散列。按类别使用不同的达标条件，短请求 TTFT ≤300 ms，长输入和长输出分别为 E2E ≤4,500 ms 和 ≤12,000 ms。Goodput 的分母包括末请求排空时间。
+
+如需核验本地七组回放，可导出匿名时长，再与刚才生成的汇总逐项比对。
+
+```bash
+"$PYTHON_BIN" "$BENCH/public_timings.py" export --run-dir "$RUN_DIR" \
+  --summary "$RUN_DIR/performance.json" --output "$RUN_DIR/request-timings.json.gz"
+"$PYTHON_BIN" "$BENCH/public_timings.py" check --input "$RUN_DIR/request-timings.json.gz" \
+  --summary "$RUN_DIR/performance.json"
+```
 
 ### 可选的历史质量抽查
 

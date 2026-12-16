@@ -2,7 +2,6 @@
 import argparse
 import errno
 import gzip
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -17,12 +16,25 @@ import stage
 LAYOUT_DIR = stage.PROJECT / "benchmarks/prefill_ep"
 LAYOUT = LAYOUT_DIR / "layout.json"
 LAYOUT_SHA = "fe39b59ab10af813dfaffe337b7893928ec8d0295756aa13d69562dc6547673e"
+STAGES = ("1", "2A", "2B", "3", "4", "5", "6", "7", "8")
+DECODE_HISTOGRAM = {"iteration_tokens": [*range(1, 33), 64, 128, 256, 512]}
 # Each row is one pass, not a warmup or a measured round.
 SERIES = {
-    "main": ((1, 2, 3, 4, 5), (4, 2, 5, 3, 1), (5, 3, 1, 4, 2)),
-    "prefill": ((5, 6, 7), (6, 7, 5), (7, 5, 6)),
-    "decode": ((8, 7), (7, 8), (8, 7)),
+    "main": (STAGES,
+             ("4", "8", "3", "7", "2B", "6", "2A", "5", "1"),
+             ("5", "6", "7", "8", "1", "2A", "2B", "3", "4")),
+    "prefill": (("5", "6", "7"), ("6", "7", "5"), ("7", "5", "6")),
+    "decode": (("8", "7"), ("7", "8"), ("8", "7")),
 }
+
+
+def stage_id(value):
+    key = str(value).upper()
+    if key == "2":
+        return "2A"  # Original budget-only configuration.
+    if key not in STAGES:
+        raise ValueError(f"Unknown TTFT stage: {value}")
+    return key
 
 
 def check_available(gpus, port):
@@ -40,12 +52,12 @@ def check_available(gpus, port):
 
 class Experiment:
     def __init__(self, number):
-        if number not in range(1, 9):
-            raise ValueError("Expected a stage from 1 to 8")
-        self.number = number
-        self.coact = number >= 7
-        self.eta = number >= 3
-        self.decode_route = "round_robin" if number <= 3 else "least_inflight"
+        key = stage_id(number)
+        self.number = int(key[0])
+        self.decode_limit = 4 if key in ("1", "2A") else 8
+        self.coact = self.number >= 7
+        self.eta = self.number >= 3
+        self.decode_route = "round_robin" if self.number <= 3 else "least_inflight"
 
     def build(self, port, gpus, directory):
         if self.coact:
@@ -54,11 +66,13 @@ class Experiment:
         plan, workers, gateway, kernel, flags = stage.build_stage(base, port, gpus, directory)
         budget = 512 if self.number == 1 else 2048
         stage.launch.configure_prefill(plan, budget, self.eta)
+        stage.launch.configure_decode_seqs(plan, self.decode_limit)
         # The replay client creates a fresh gateway on a local ephemeral port.
         # Keep the standalone gateway and the measured one on the same policies.
         route = ["--decode-routing-policy", self.decode_route]
         gateway.argv.extend(route)
         flags.update(rate=8, prefill_budget=budget, eta_prefill_budget=budget if self.eta else 0,
+                     decode_limit=self.decode_limit, adaptive=False, long_prefill_cap=0,
                      decode_route=self.decode_route, prefill_ep=self.number >= 6,
                      decode_ep=self.number == 8, coactivation_layout=self.coact,
                      replay_args=["--rate", "8", "--eta-prefill-budget",
@@ -67,6 +81,8 @@ class Experiment:
             flags["layout_sha256"] = LAYOUT_SHA
         for worker in workers:
             prefill = worker.name.startswith("prefill")
+            if not prefill:
+                worker.argv.extend(["--custom-histogram-buckets", json.dumps(DECODE_HISTOGRAM)])
             if flags["prefill_ep" if prefill else "decode_ep"]:
                 worker.argv.append("--enable-expert-parallel")
             if prefill and self.coact:
@@ -96,12 +112,18 @@ class Experiment:
             salts.add(block["salt"])
         if len(salts) != 3:
             raise RuntimeError("Each round requires its own cache salt")
+        if self.number >= 5:
+            capture = json.loads((directory / "kernel-capture.json").read_bytes())
+            if (capture["capture_sizes"] != list(range(1, self.decode_limit + 1))
+                    or capture["captured_layer_batch_rank_combinations"] != 43 * 2 * 2 * self.decode_limit
+                    or capture["native_fallbacks"] != 0):
+                raise RuntimeError("Incomplete Triton capture across Decode replicas, layers, ranks and batches")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     group = p.add_mutually_exclusive_group(required=True)
-    group.add_argument("--stage", type=int, choices=range(1, 9), help="Run a single independent load")
+    group.add_argument("--stage", type=stage_id, choices=STAGES, help="Run a single load (2 aliases 2A)")
     group.add_argument("--series", choices=tuple(SERIES), help="Run all three passes in the recorded order")
     p.add_argument("--load", type=int, choices=(1, 2, 3), help="Load number for a single stage (default 1)")
     p.add_argument("--run-dir", type=Path)

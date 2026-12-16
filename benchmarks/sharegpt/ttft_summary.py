@@ -10,10 +10,11 @@ from public_timings import calculate, COUNTS, p95, SLO
 from replay_bench import TRANSFER
 from seq_summary import read, require
 from seq_trace import compact, PROTOCOL, TRACE_SHA
+from ttft import DECODE_HISTOGRAM, LAYOUT, LAYOUT_SHA, STAGES, stage_id
 
 
 SCHEDULE_SHA = "410e60b4518de32247f6bd1ab4fc506cf6ef67a05c2a3542bce101947fddba5c"
-# Calculated from selection.json and scenario A prompt lengths. The CPU test
+# Calculated from selection.json and the 8 req/s workload. The CPU test
 # reconstructs this identity without requiring the original ShareGPT corpus.
 FIELDS = ("index", "kind", "prompt_hash", "prompt_tokens", "planned_output",
           "offset_s", "source_row", "session", "turn")
@@ -22,17 +23,23 @@ CODE = {"seq_replay.py", "pd_gateway.py", "prefix_index.py", "prefill_eta.py", "
 
 
 def fleet_config(folder, stage):
+    key = stage_id(stage)
+    stage = int(key[0])
     require((folder / "DONE").is_file(), f"{folder}: missing DONE")
     fleet = read(folder / "fleet.json")
     flags = fleet["flags"]
     expected = dict(rate=8, prefill_budget=512 if stage == 1 else 2048,
+                    decode_limit=4 if key in ("1", "2A") else 8, adaptive=False, long_prefill_cap=0,
+                    native_prefix=True, shared_cpu=False, replay_short_protection=False,
+                    service_short_protection=False, hadamard=False, graph="FULL_DECODE_ONLY",
+                    gateway_policy="prefix" if stage >= 3 else "rr",
                     eta_prefill_budget=2048 if stage >= 3 else 0, triton_decode=stage >= 5,
                     prefill_ep=stage >= 6, decode_ep=stage == 8, coactivation_layout=stage >= 7,
                     decode_route="least_inflight" if stage >= 4 else "round_robin")
     if stage >= 7:
-        layout = Path(__file__).resolve().parents[1] / "prefill_ep/layout.json"
-        expected["layout_sha256"] = sha256(layout.read_bytes()).hexdigest()
-    require(fleet["stage"] == folder.name and all(flags[k] == v for k, v in expected.items()),
+        require(sha256(LAYOUT.read_bytes()).hexdigest() == LAYOUT_SHA, "unexpected expert layout")
+        expected["layout_sha256"] = LAYOUT_SHA
+    require(fleet["stage"] == folder.name and all(flags.get(k) == v for k, v in expected.items()),
             f"{folder}: unexpected experiment flags")
     ports = {"prefill": set(), "decode": set()}
     workers = {s["name"]: s for s in fleet["services"] if s["name"] != "gateway"}
@@ -48,13 +55,18 @@ def fleet_config(folder, stage):
             return argv[argv.index(option) + 1] if option in argv else None
 
         budget = flags["prefill_budget"] if prefill else 512
+        limit = 4 if prefill else flags["decode_limit"]
         graph = json.loads(value("--compilation-config"))
+        histogram = value("--custom-histogram-buckets")
         require(value("--max-num-batched-tokens") == str(budget)
-                and graph["cudagraph_mode"] == "FULL_DECODE_ONLY" and graph["cudagraph_capture_sizes"] == [1, 2, 3, 4]
+                and graph["cudagraph_mode"] == "FULL_DECODE_ONLY"
+                and graph["cudagraph_capture_sizes"] == list(range(1, limit + 1))
+                and graph["max_cudagraph_capture_size"] == limit
+                and (histogram is None if prefill else json.loads(histogram or "null") == DECODE_HISTOGRAM)
                 and json.loads(value("--kv-transfer-config"))["kv_connector"] == "NixlConnector"
                 and "--enable-chunked-prefill" in argv and "--enable-prefix-caching" in argv
                 and value("--moe-backend") == "marlin" and value("--block-size") == "256"
-                and value("--tensor-parallel-size") == "2" and value("--max-num-seqs") == "4"
+                and value("--tensor-parallel-size") == "2" and value("--max-num-seqs") == str(limit)
                 and value("--kv-cache-dtype") == "fp8" and "--enable-eplb" not in argv
                 and ("--enable-expert-parallel" in argv) == (stage >= (6 if prefill else 8))
                 and value("--worker-extension-cls") == ("coact_worker.CoactWorker" if prefill and stage >= 7 else None)
@@ -181,6 +193,7 @@ def line(label, values):
 
 
 def report(root, stages, loads):
+    stages = [stage_id(s) for s in stages]
     require(len(set(stages)) == len(stages), "duplicate stage")
     salts, code = set(), {}
     results = {s: [load_metrics(root / f"stage-{s}-load-{i}", s, salts, code)
@@ -201,7 +214,7 @@ def report(root, stages, loads):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", required=True, type=Path)
-    parser.add_argument("--stages", type=int, nargs="+", choices=range(1, 9), default=[1, 2, 3, 4, 5])
+    parser.add_argument("--stages", type=stage_id, nargs="+", choices=STAGES, default=STAGES)
     parser.add_argument("--loads", type=int, choices=(1, 2, 3), default=3)
     args = parser.parse_args()
     try:

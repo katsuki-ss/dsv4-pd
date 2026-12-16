@@ -1,4 +1,4 @@
-"""Export anonymized latency durations, or verify the published table with Python's standard library."""
+"""Export or verify anonymized durations for the optional seven-configuration replay at 6 req/s."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -9,7 +9,6 @@ import math
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[2]
 STAGES = ("rr", "li", "prefix", "protected", "shared", "triton", "prefix-triton")
 SLO = {"short": 300, "long_input": 4500, "long_output": 12000}
 COUNTS = {"short": 159, "long_input": 71, "long_output": 70}
@@ -86,7 +85,8 @@ def check(args, expected):
         blocks[stage][repeat] = (duration, rows)
 
     markdown = {}
-    for line in args.report.read_text(encoding="utf-8").splitlines():
+    report_lines = args.report.read_text(encoding="utf-8").splitlines() if args.report else ()
+    for line in report_lines:
         cells = [x.strip() for x in line.strip("|").split("|")]
         if line.startswith("|") and cells[0] in STAGES:
             if cells[0] in markdown:
@@ -101,10 +101,12 @@ def check(args, expected):
         compare(pooled, expected["stages"][stage]["pooled"], stage)
         cells = [str(pooled["slo_met"]), f"{pooled['goodput_rps']:.3f}", f"{pooled['short_ttft_p95_ms']:.1f}",
                  f"{pooled['request_tpot_p95_ms']:.3f}", f"{pooled['e2e_p95_ms']:,.1f}"]
-        if cells != markdown.get(stage):
+        if args.report and cells != markdown.get(stage):
             raise ValueError(f"Published Markdown row differs: {stage}")
         print(f"{stage:<15} " + "   ".join(cells))
-    print("Verified 14 measured blocks, 4,200 request durations and 7 published table rows.")
+    count = sum(len(rows) for stage in blocks.values() for _, rows in stage.values())
+    extra = f" and {len(markdown)} Markdown rows" if args.report else ""
+    print(f"Verified {count:,} request durations against the summary{extra}.")
 
 
 if __name__ == "__main__":
@@ -114,10 +116,10 @@ if __name__ == "__main__":
     make.add_argument("--run-dir", required=True, type=Path)
     make.add_argument("--output", required=True, type=Path)
     audit = sub.add_parser("check")
-    audit.add_argument("--input", type=Path, default=ROOT / "results/request-timings.json.gz")
-    audit.add_argument("--report", type=Path, default=ROOT / "results/PERFORMANCE.md")
+    audit.add_argument("--input", type=Path, required=True, help="Anonymized timings from export")
+    audit.add_argument("--report", type=Path, help="Also check the seven rows of a local Markdown table")
     for p in (make, audit):
-        p.add_argument("--summary", type=Path, default=ROOT / "results/performance.json")
+        p.add_argument("--summary", type=Path, required=True, help="JSON summary from export_results.py")
     args = parser.parse_args()
     expected = json.loads(args.summary.read_text(encoding="utf-8"))
     (export if args.command == "export" else check)(args, expected)

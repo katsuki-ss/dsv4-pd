@@ -1,4 +1,8 @@
-"""Recompute the published 8 req/s comparisons. Python 3.10+, standard library only."""
+"""Verify the frozen nine-configuration experiment. Python 3.10+, no GPU.
+
+The default run compares all published CSV cells. --write regenerates the
+derived tables from the same pinned inputs. Replays use a separate tool.
+"""
 
 import argparse
 import csv
@@ -11,228 +15,265 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SERIES = {"main": (1, 2, 3, 4, 5), "prefill": (5, 6, 7), "decode": (7, 8)}
-# A separate replay of the stage 5 configuration. Never pool it with main/5.
-CHUNK_SERIES = {"fixed": (5,), "adaptive": (5,)}
-CHUNK_DATA = "adaptive-prefill/timings.csv.gz"
-SLO_MS = {"short": 300, "long_input": 4500, "long_output": 12000}
-SCHEDULE_SHA256 = "410e60b4518de32247f6bd1ab4fc506cf6ef67a05c2a3542bce101947fddba5c"
-INPUT_SHA256 = {
-    "timings.csv.gz": "4705891f6133b61653015f67eae41e17853537f9f6feaecb989639aa3be9b110",
-    "holdout.csv.gz": "8e700b9c5e7021e39ab51f12d9ea82f34fb2523ef7d47bf15d4b9a71f646fe0c",
-    CHUNK_DATA: "80c0ae9b328c4932bc32aadb76ded590f42a0cfb49f4f186455ec5199ff6c8be",
+SHA256 = {
+    "timings.csv.gz": "d7bfbe7d743bdcb212c5663296b01eca943783911af90d90ba3eff7b7c8f159d",
+    "receipts.json.gz": "ea4afbbe91ceb012e83af8ee60991b131165316d80ef13bc3b10aebdd5f5ee34",
+    "histogram.csv.gz": "bf204c97fe00d232752ad35f1155577bf5b01be5217967fe02902bde24a50f29",
+    "workload.csv": "8a3ce0c47dfba9cd9725b3b279c34ee4d4d3de2cbbfe8bf7d3261c3e160e2155",
+    "protocol.json": "cda4c48f418f8b798f4e00bd4716a00f5dcb27aa496b1279fc9841a5f1b77b41",
 }
+LATENCIES = ("prefill", "decode_queue", "ttft", "tpot", "e2e")
+TARGETS = {"short": 300, "long_input": 4500, "long_output": 12000}
 
 
-def check(ok, message):
+def check(ok, context):
     if not ok:
-        raise ValueError(message)
+        raise ValueError(f"Archive mismatch: {context}")
 
 
-def archived(name):
-    path = HERE / name
-    check(hashlib.sha256(path.read_bytes()).hexdigest() == INPUT_SHA256[name], name)
-    with gzip.open(path, "rt", encoding="ascii", newline="") as stream:
-        yield from csv.DictReader(stream)
+def read(name):
+    with (gzip.open if name.endswith(".gz") else open)(
+        HERE / name, "rt", encoding="utf-8", newline=""
+    ) as f:
+        return list(csv.DictReader(f))
 
 
-def schedule():
-    # The 8 req/s replay reused scenario A in arrival order at 75% of the offsets.
-    path = HERE.parent / "mxfp4" / "workloads.csv"
-    with path.open(encoding="utf-8", newline="") as stream:
-        rows = [r for r in csv.DictReader(stream) if r["scenario"] == "A"]
-    check(len(rows) == 300, "scenario A must have 300 entries")
-    sessions = defaultdict(list)
-    mix = Counter()
-    for i, r in enumerate(rows):
-        n, m = int(r["prompt_tokens"]), int(r["output_tokens"])
-        kind = "long_input" if n >= 1024 else "long_output" if m >= 64 else "short"
-        check(int(r["index"]) == i and kind == r["kind"], f"scenario A slot {i}")
-        r.update(n=n, m=m, planned=float(r["offset_s"]) * 0.75)
-        mix[kind, bool(r["session_no"])] += 1
-        if r["session_no"]:
-            sessions[r["session_no"]].append(int(r["turn_zero_based"]))
-    offsets = json.dumps([r["planned"] for r in rows], separators=(",", ":")).encode()
-    check(hashlib.sha256(offsets).hexdigest() == SCHEDULE_SHA256, "scheduled arrivals")
-    check(len(sessions) == 20 and all(t == [0, 1, 2, 3] for t in sessions.values()), "turns")
-    check([sum(r[k] for r in rows) for k in ("n", "m")] == [159492, 18590], "token totals")
-    for kind in SLO_MS:
-        subset = [r for r in rows if r["kind"] == kind]
-        n, m = [r["n"] for r in subset], [r["m"] for r in subset]
-        print(f"{kind}: {mix[kind, False]} + {mix[kind, True]}, "
-              f"input {min(n)}-{max(n)}, output {min(m)}-{max(m)}")
-    share = sum(r["n"] for r in rows if r["kind"] == "long_input") / sum(r["n"] for r in rows)
-    print(f"Long inputs account for {100 * share:.1f}% of input tokens")
-    return rows
-
-
-def timings(trace, filename="timings.csv.gz", experiments=SERIES):
-    groups = defaultdict(list)
-    for r in archived(filename):
-        for k in ("stage", "load", "round", "slot", "uncached_tokens", "both_busy", "decode_inflight"):
-            r[k] = int(r[k])
-        for k in ("actual_s", "prefill_ms", "decode_queue_ms", "ttft_ms", "tpot_ms", "e2e_ms"):
-            r[k] = float(r[k])
-            check(math.isfinite(r[k]) and r[k] >= 0, k)
-        check(0 <= r["slot"] < len(trace), "request slot")
-        spec = trace[r["slot"]]
-        if filename == CHUNK_DATA:
-            first, last = float(r["first_token_ms"]), float(r["last_token_ms"])
-            check(0 <= first <= last <= r["e2e_ms"], "token event order")
-            check(math.isclose((last - first) / (spec["m"] - 1), r["tpot_ms"],
-                               abs_tol=1e-9), "per-request TPOT")
-        check(0 <= r["uncached_tokens"] <= spec["n"], "cache count")
-        check(-0.005 <= r["actual_s"] - spec["planned"] <= 0.250, "dispatch lag")
-        check(r["prefill_ms"] <= r["ttft_ms"] <= r["e2e_ms"], "timing order")
-        check(r["both_busy"] in (0, 1) and r["decode_inflight"] >= 0, "gateway counters")
-        r["kind"] = spec["kind"]
-        elapsed = r["ttft_ms"] if r["kind"] == "short" else r["e2e_ms"]
-        r["met"] = elapsed <= SLO_MS[r["kind"]]
-        groups[r["series"], r["stage"], r["load"]].append(r)
-    keys = [(name, s, t) for name, stages in experiments.items() for s in stages for t in (1, 2, 3)]
-    check(list(groups) == keys, "missing or unexpected configuration")
-    return groups
-
-
-def p95(rows, field):
-    return stats.quantiles((r[field] for r in rows), n=100, method="inclusive")[94]
-
-
-def measure(key, rows, output_tokens):
-    series, stage, trial = key
-    expected = [(rep, slot) for rep in (1, 2) for slot in range(300)]
-    check([(r["round"], r["slot"]) for r in rows] == expected, key)
-    short, long_in, long_out = [[r for r in rows if r["kind"] == kind] for kind in SLO_MS]
-    misses = [r for r in short if not r["met"]]
-    late = [r for r in misses if r["prefill_ms"] <= 300]
-    budget = 512 if stage == 1 else 2048
-    over = [r for r in long_in if r["uncached_tokens"] > budget]
-    # Include drain time once per round, then pool both rounds before dividing.
-    seconds = 0
-    for rep in (1, 2):
-        last = max(r["actual_s"] + r["e2e_ms"] / 1000 for r in rows if r["round"] == rep)
-        seconds += max(300 / 8, last)
-        if series == "main" and stage in (1, 2):
-            check(sum(r["round"] == rep for r in over) == (55 if stage == 1 else 12), key)
-    met = sum(r["met"] for r in rows)
-    return dict(
-        series=series, stage=stage, load=trial,
-        short_met=len(short) - len(misses),
-        long_input_met=sum(r["met"] for r in long_in),
-        long_output_met=sum(r["met"] for r in long_out),
-        met=met, short_prefill_over_300=len(misses) - len(late),
-        short_both_busy_missed=sum(r["both_busy"] for r in misses),
-        short_late_after_prefill=len(late),
-        short_late_after_prefill_full=sum(r["decode_inflight"] >= 4 for r in late),
-        long_input_over_budget=len(over),
-        short_met_pct=100 * (len(short) - len(misses)) / len(short),
-        met_pct=100 * met / len(rows),
-        short_ttft_p95_ms=p95(short, "ttft_ms"),
-        short_prefill_p95_ms=p95(short, "prefill_ms"),
-        short_decode_queue_p95_ms=p95(short, "decode_queue_ms"),
-        long_input_e2e_p95_ms=p95(long_in, "e2e_ms"),
-        long_output_e2e_p95_ms=p95(long_out, "e2e_ms"),
-        ttft_p95_ms=p95(rows, "ttft_ms"), tpot_p95_ms=p95(rows, "tpot_ms"),
-        e2e_p95_ms=p95(rows, "e2e_ms"), completion_rps=len(rows) / seconds,
-        goodput_rps=met / seconds, output_tps=2 * output_tokens / seconds,
-    )
-
-
-def summarize(loads, experiments=SERIES):
-    for series, stages in experiments.items():
-        for stage in stages:
-            group = [r for r in loads if (r["series"], r["stage"]) == (series, stage)]
-            agg = dict(series=series, stage=stage)
-            for k in group[0]:
-                if k in ("series", "stage", "load"):
-                    continue
-                values = [r[k] for r in group]
-                if isinstance(values[0], int):
-                    agg[k] = sum(values)
-                else:
-                    agg[k] = stats.mean(values)
-                    agg[k + "_sd"] = stats.stdev(values)
-            yield agg
-
-
-def chunk_pairs(groups):
-    """Align the two runs by load, measured round and slot, not completion order."""
-    for trial in (1, 2, 3):
-        baseline = groups["fixed", 5, trial]
-        candidate = groups["adaptive", 5, trial]
-        gain = loss = total = 0
-        for a, b in zip(baseline, candidate, strict=True):
-            check((a["round"], a["slot"]) == (b["round"], b["slot"]), "pair mismatch")
-            if a["kind"] == "short":
-                total += 1
-                gain += not a["met"] and b["met"]
-                loss += a["met"] and not b["met"]
-        check(total == 318, "short request count")
-        yield dict(load=trial, short_count=total, gain=gain, loss=loss, net=gain-loss)
-
-
-def holdout():
-    rows = [{k: int(v) for k, v in r.items()} for r in archived("holdout.csv.gz")]
-    expected = [(i, layer) for i in range(48) for layer in range(43)]
-    check([(r["sample"], r["layer"]) for r in rows] == expected, "holdout coverage")
-    check(sum(r["tokens"] for r in rows) == 25499 * 43, "holdout token count")
-    for layout in ("linear", "coact"):
-        metrics = {"layout": layout}
-        for unit in ("pairs", "blocks"):
-            shares = []
-            for r in rows:
-                a, b = (r[f"{layout}_rank{i}_{unit}"] for i in (0, 1))
-                check(a >= 0 and b >= 0 and a + b > 0, "assignment counts")
-                if unit == "pairs":
-                    check(a + b == r["tokens"] * 6, "six routed experts per token")
-                shares.append(100 * abs(a - b) / (a + b))
-            metrics[unit + "_skew_pct"] = stats.mean(shares)
-        yield metrics
-
-
-def compare(name, rows, write):
-    csv_rows = [{k: f"{v:.6f}" if isinstance(v, float) else str(v)
-                 for k, v in r.items()} for r in rows]
-    path = HERE / name
+def table(name, rows, write):
+    # Stable precision across Python versions and operating systems.
+    cells = [{k: f"{v:.8f}" if isinstance(v, float) else str(v)
+              for k, v in row.items()} for row in rows]
     if write:
-        with path.open("w", encoding="utf-8", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=list(csv_rows[0]), lineterminator="\n")
+        with (HERE / name).open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(cells[0]), lineterminator="\n")
             writer.writeheader()
-            writer.writerows(csv_rows)
-    with path.open(encoding="utf-8", newline="") as stream:
-        check(list(csv.DictReader(stream)) == csv_rows, f"mismatch: {name}")
+            writer.writerows(cells)
+    saved = read(name)
+    check(len(saved) == len(cells), name)
+    for i, (a, b) in enumerate(zip(saved, cells, strict=True), 2):
+        check(a == b, f"{name} line {i}")
+
+
+def tag(row):
+    return row["arm"] + str(row["load"])
+
+
+def group_rows(name, protocol):
+    grouped = defaultdict(list)
+    for row in read(name):
+        check(row["stage"] == protocol["stage_ids"][row["arm"]], name)
+        grouped[tag(row), int(row["repeat"])].append(row)
+    check(set(grouped) == {(t, rep) for t in protocol["order"] for rep in (1, 2)}, name)
+    return grouped
+
+
+def check_config(rec, protocol):
+    arm, flags = rec["arm"], rec["flags"]
+    i = list(protocol["stage_ids"]).index(arm)
+    expected = dict(native_prefix=True, shared_cpu=False, adaptive=False, hadamard=False,
+                    graph="FULL_DECODE_ONLY", replay_short_protection=False,
+                    service_short_protection=False, long_prefill_cap=0,
+                    prefill_budget=2048 if i >= 1 else 512, decode_limit=8 if i >= 2 else 4,
+                    gateway_policy="prefix" if i >= 3 else "rr",
+                    eta_prefill_budget=2048 if i >= 3 else 0,
+                    decode_route="least_inflight" if i >= 4 else "round_robin",
+                    triton_decode=i >= 5, prefill_ep=i >= 6, coactivation_layout=i >= 7,
+                    decode_ep=i == 8)
+    if i >= 7:
+        expected["layout_sha256"] = protocol["layout_sha256"]
+    check(flags == expected and rec["stage"] == protocol["stage_ids"][arm], tag(rec))
+    if i >= 5:
+        check(rec["numeric"] and rec["fallbacks"] == 0 and rec["kernels"] == 43 * 4 * 8
+              and rec["capture_sizes"] == list(range(1, 9)), tag(rec) + " Triton")
+    else:
+        check(rec["numeric"] is None and rec["kernels"] == 0, tag(rec) + " FlashMLA")
+
+
+def check_request(r, ref):
+    ctx = f"{tag(r)} round {r['repeat']} index {r['index']}"
+    check(all(r[k] == ref[k] for k in ("index", "kind", "prompt_tokens", "output_tokens")), ctx)
+    prompt, output = int(r["prompt_tokens"]), int(r["output_tokens"])
+    kind = "long_input" if prompt >= 1024 else "long_output" if output >= 64 else "short"
+    check(r["kind"] == kind and 0 <= int(r["cached_tokens"]) <= prompt
+          and int(r["cached_tokens"]) + int(r["uncached_tokens"]) == prompt, ctx)
+    for metric in LATENCIES:
+        key = metric + "_ms"
+        r[key] = float(r[key])
+        check(math.isfinite(r[key]) and r[key] >= 0, ctx + " " + key)
+    first, last = float(r["first_token_ms"]), float(r["last_token_ms"])
+    check(0 <= first <= last <= r["e2e_ms"] + .1 and r["prefill_ms"] <= r["ttft_ms"] + .1
+          and 0 < r["ttft_ms"] <= r["e2e_ms"] + .1, ctx + " time order")
+    check(math.isclose((last - first) / (output - 1), r["tpot_ms"], abs_tol=1e-8), ctx + " TPOT")
+    lag = (float(r["actual_offset_s"]) - float(ref["offset_s"])) * 1000
+    check(-5 <= lag <= 250, ctx + " arrival")
+    r["passed"] = (r["ttft_ms"] if kind == "short" else r["e2e_ms"]) <= TARGETS[kind]
+    check(int(r["met_slo"]) == r["passed"], ctx + " SLO")
+
+
+def check_round(snap, rows, hist, trace, cap):
+    ctx = f"{tag(rows[0])} round {snap['repeat']}"
+    for r, ref in zip(rows, trace, strict=True):
+        check_request(r, ref)
+    last = max(float(r["actual_offset_s"]) + r["e2e_ms"] / 1000 for r in rows)
+    check(abs(max(300 / 8, last) - snap["duration_s"]) < .001, ctx + " duration")
+    check(snap["prefill_counts"] == [sum(int(r["prefill_replica"]) == i for r in rows)
+                                     for i in (1, 2)], ctx + " Prefill")
+    bins = {(int(r["decode"]), int(r["step_tokens"])): int(r["steps"]) for r in hist}
+    check(len(hist) == len(bins) == 64, ctx + " histogram size")
+    counts = Counter()
+    for d in snap["decode"]:
+        replica = d["replica"]
+        steps = {n: bins[replica, n] for n in range(1, 33)}
+        tokens = sum(int(r["output_tokens"]) for r in rows if int(r["decode_replica"]) == replica)
+        check(all(v >= 0 and (n <= cap or v == 0) for n, v in steps.items())
+              and sum(steps.values()) == d["steps"] and d["tokens"] == d["generated"] == tokens
+              and sum(n * v for n, v in steps.items()) == tokens, ctx + " Decode")
+        counts.update(steps)
+    return counts
+
+
+def metrics(rows, seconds, steps, budget, limit):
+    short = [r for r in rows if r["kind"] == "short"]
+    missed = [r for r in short if not r["passed"]]
+    late = [r for r in missed if r["prefill_ms"] <= 300]
+    passed = sum(r["passed"] for r in rows)
+    output = sum(int(r["output_tokens"]) for r in rows)
+
+    def p95(part, name):
+        return stats.quantiles((r[name + "_ms"] for r in part), n=100, method="inclusive")[94]
+
+    def long(kind):
+        return [r for r in rows if r["kind"] == kind]
+
+    result = dict(
+        short_met=len(short) - len(missed), short_count=len(short),
+        short_met_pct=100 * (len(short) - len(missed)) / len(short),
+        short_ttft_p95_ms=p95(short, "ttft"), ttft_p95_ms=p95(rows, "ttft"),
+        tpot_p95_ms=p95(rows, "tpot"), e2e_p95_ms=p95(rows, "e2e"),
+        completion_rps=len(rows) / seconds, goodput_rps=passed / seconds,
+        output_tps=output / seconds,
+    )
+    for kind in ("long_input", "long_output"):
+        part = long(kind)
+        result[kind + "_e2e_p95_ms"] = p95(part, "e2e")
+        result[kind + "_met"] = sum(r["passed"] for r in part)
+        result[kind + "_count"] = len(part)
+    result.update(
+        short_prefill_p95_ms=p95(short, "prefill"),
+        short_decode_queue_p95_ms=p95(short, "decode_queue"),
+        short_missed=len(missed), short_prefill_over_300=len(missed) - len(late),
+        short_miss_p_le300_p_plus_dq_gt300=sum(r["prefill_ms"] + r["decode_queue_ms"] > 300
+                                               for r in late),
+        short_late_after_prefill_ge_limit=sum(int(r["decode_inflight"]) >= limit for r in late),
+        short_inflight_ge_limit=sum(int(r["decode_inflight"]) >= limit for r in short),
+        short_busy_decode_with_idle_peer=sum(int(r["decode_inflight"]) > 0 and
+                                            int(r["decode_idle_alternatives"]) > 0 for r in short),
+        short_both_busy=sum(int(r["prefill_both_busy"]) for r in short),
+        short_both_busy_missed=sum(int(r["prefill_both_busy"]) for r in missed),
+        long_input_over_budget=sum(int(r["uncached_tokens"]) > budget for r in long("long_input")),
+        steps=sum(steps.values()), steps_gt4=sum(v for n, v in steps.items() if n > 4),
+        count=len(rows), met=passed, output_tokens=output, duration_s=seconds,
+    )
+    result["steps_gt4_pct"] = 100 * result["steps_gt4"] / result["steps"]
+    return result
+
+
+def summarize(loads):
+    # Rates and latency percentiles are equally weighted per load. Counts add.
+    result = {}
+    for k, v in loads[0].items():
+        values = [m[k] for m in loads]
+        result[k] = sum(values) if isinstance(v, int) else stats.mean(values)
+    for k, v in loads[0].items():
+        if isinstance(v, float):
+            result[k + "_sd"] = stats.stdev(m[k] for m in loads)
+    return result
+
+
+def compare(a, b, status, results):
+    x, y = status[a], status[b]
+    check(x.keys() == y.keys() and len(x) == 954, f"{a}/{b} short pairs")
+    gain = sum(not x[k] and y[k] for k in x)
+    loss = sum(x[k] and not y[k] for k in x)
+    before, after = results[a], results[b]
+    check(gain - loss == after["short_met"] - before["short_met"], f"{a}/{b} net")
+    return dict(baseline=a, candidate=b, short_count=len(x), gain=gain, loss=loss,
+                net=gain - loss, pp=100 * (gain - loss) / len(x),
+                tpot_change_pct=100 * (after["tpot_p95_ms"] / before["tpot_p95_ms"] - 1),
+                delta_short_ttft_p95_ms=after["short_ttft_p95_ms"] - before["short_ttft_p95_ms"],
+                delta_goodput_rps=after["goodput_rps"] - before["goodput_rps"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write", action="store_true", help="regenerate the output CSVs")
+    parser.add_argument("--write", action="store_true", help="rewrite derived CSV tables")
     args = parser.parse_args()
-    trace = schedule()
-    output_tokens = sum(r["m"] for r in trace)
-    loads = [measure(k, r, output_tokens) for k, r in timings(trace).items()]
-    stages = list(summarize(loads))
-    layouts = list(holdout())
-    compare("loads.csv", loads, args.write)
-    compare("summary.csv", stages, args.write)
-    compare("layouts.csv", layouts, args.write)
-    chunks = timings(trace, CHUNK_DATA, CHUNK_SERIES)
-    chunk_loads = [measure(k, r, output_tokens) for k, r in chunks.items()]
-    chunk_stats = list(summarize(chunk_loads, CHUNK_SERIES))
-    pairs = list(chunk_pairs(chunks))
-    compare("adaptive-prefill/loads.csv", chunk_loads, args.write)
-    compare("adaptive-prefill/summary.csv", chunk_stats, args.write)
-    compare("adaptive-prefill/pairs.csv", pairs, args.write)
-    print("\nseries   stage   short   TTFT95  TPOT95   long-in  long-out  done/s  good/s")
-    for r in stages + chunk_stats:
-        print("{series:8} {stage:3}  {short_met:4}/954 {short_ttft_p95_ms:7.1f} "
-              "{tpot_p95_ms:7.3f}  {long_input_e2e_p95_ms:8.1f} {long_output_e2e_p95_ms:8.1f} "
-              "{completion_rps:7.3f} {goodput_rps:7.3f}".format(**r))
-    for r in layouts:
-        print("{layout}: assignment skew {pairs_skew_pct:.2f}%, "
-              "estimated block skew {blocks_skew_pct:.2f}%".format(**r))
-    print("Adaptive Prefill: +{} / -{} short requests meeting the SLO".format(
-        sum(p["gain"] for p in pairs), sum(p["loss"] for p in pairs)))
-    print("OK: 21,600 timed requests, 36 loads, 2,064 holdout sample-layer pairs")
+    for name, digest in SHA256.items():
+        check(hashlib.sha256((HERE / name).read_bytes()).hexdigest() == digest, name)
+    protocol = json.loads((HERE / "protocol.json").read_bytes())
+    stages = protocol["stage_ids"]
+    trace = read("workload.csv")
+    check(protocol["slo_ms"] == TARGETS and [int(r["index"]) for r in trace] == list(range(300))
+          and Counter(r["kind"] for r in trace) == dict(short=159, long_input=71, long_output=70),
+          "workload")
+    receipts = json.loads(gzip.decompress((HERE / "receipts.json.gz").read_bytes()))
+    check([tag(r) for r in receipts] == protocol["order"] and len(receipts) == 27
+          and {tag(r) for r in receipts} == {a + str(i) for a in stages for i in (1, 2, 3)},
+          "load order")
+    times = group_rows("timings.csv.gz", protocol)
+    hist = group_rows("histogram.csv.gz", protocol)
+    loads, status, seen = {}, defaultdict(dict), set()
+    for rec in receipts:
+        check_config(rec, protocol)
+        arm, load, flags = rec["arm"], rec["load"], rec["flags"]
+        budget, limit = flags["prefill_budget"], flags["decode_limit"]
+        rows, steps, spans, cpu, nixl = [], Counter(), [], [], 0
+        check([s["repeat"] for s in rec["rounds"]] == [0, 1, 2], tag(rec))
+        for snap in rec["rounds"]:
+            rep, dec = snap["repeat"], snap["decode"]
+            check(snap["phase"] == ("measured" if rep else "warmup")
+                  and snap["nixl_ok"] and snap["sample_count"] >= 5 and snap["lag_max_ms"] <= 250
+                  and len(snap["prefill_counts"]) == 2 and sum(snap["prefill_counts"]) == 300
+                  and sorted(d["replica"] for d in dec) == [1, 2]
+                  and all(d["nixl_bytes"] > 0 and d["generated"] > 0 for d in dec)
+                  and sum(d["generated"] for d in dec) == 18590
+                  and snap["raw_sha256"] not in seen, tag(rec) + " receipt")
+            seen.add(snap["raw_sha256"])
+            if not rep:
+                continue
+            key = tag(rec), rep
+            part = times[key]
+            steps.update(check_round(snap, part, hist[key], trace, limit))
+            rows.extend(part)
+            spans.append(snap["duration_s"])
+            cpu.append(snap["host_cpu"])
+            nixl += sum(d["nixl_bytes"] for d in dec)
+            for r in part:
+                if r["kind"] == "short":
+                    status[arm][load, rep, r["index"]] = r["passed"]
+        loads[arm, load] = dict(stage=stages[arm], arm=arm, load=load, prefill_budget=budget,
+                                decode_limit=limit, r1_s=spans[0], r2_s=spans[1],
+                                **metrics(rows, sum(spans), steps, budget, limit),
+                                cpu_busy_pct=stats.mean(cpu), nixl_gib=nixl / 2**30)
+
+    results = {}
+    for arm, stage in stages.items():
+        group = [loads[arm, i] for i in (1, 2, 3)]
+        common = {k: group[0][k] for k in ("stage", "arm", "prefill_budget", "decode_limit")}
+        values = [{k: v for k, v in row.items() if k not in (*common, "load", "r1_s", "r2_s")}
+                  for row in group]
+        results[arm] = dict(**common, loads=3, **summarize(values))
+    pairs = [compare(a, b, status, results) for a, b in
+             (*zip(stages, list(stages)[1:]), ("rr", "wide"), ("rr", "triton"))]
+    table("summary.csv", list(results.values()), args.write)
+    table("loads.csv", sorted(loads.values(), key=lambda r: (r["stage"], r["load"])), args.write)
+    table("pairs.csv", pairs, args.write)
+    print("Stage   Short met    Short TTFT    TTFT      TPOT      E2E    Done/s  Good/s")
+    for row in results.values():
+        print("{stage:5}   {short_met:3}/{short_count}      {short_ttft_p95_ms:7.1f} "
+              "{ttft_p95_ms:8.1f} {tpot_p95_ms:9.3f} {e2e_p95_ms:8.1f} "
+              "{completion_rps:8.3f} {goodput_rps:7.3f}".format(**row))
+    print(f"Verified {len(loads)} loads, {sum(r['count'] for r in results.values()):,} timed requests, "
+          f"{sum(r['output_tokens'] for r in results.values()):,} output tokens.")
 
 
 if __name__ == "__main__":

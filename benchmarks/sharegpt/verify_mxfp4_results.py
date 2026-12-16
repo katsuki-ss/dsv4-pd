@@ -1,10 +1,10 @@
-"""Recalculate the published MXFP4 tables from anonymized measurements.
+"""Recalculate the optional MXFP4 routing and cache tables at 6 req/s.
 
 Run with Python 3.9+ and no dependencies. The input contains measured requests
 only. A6 is common to the routing and cache experiments and is counted once.
-The hashes detect changes to this export, not the identity of any model or GPU.
 """
 
+import argparse
 import csv
 import gzip
 import hashlib
@@ -15,12 +15,6 @@ from pathlib import Path
 from statistics import median
 
 
-ROOT = Path(__file__).resolve().parents[2] / "results" / "mxfp4"
-FILES = {
-    "rounds.csv": "a3c2bc361f9844bb01b00c0487735f4b631e20f64cac36bbc9463bbf5d0e7fca",
-    "workloads.csv": "de46f0950c176adb5067be57e58727f49a0e925dfaecbd8a3cf5addcbcba11f5",
-    "timings.csv.gz": "a2db10bceef049fb8b410ff85eecc594b1840673991902a15402cf92c32f1cb4",
-}
 SLO = {"short": ("ttft_ms", 300), "long_input": ("e2e_ms", 4500), "long_output": ("e2e_ms", 12000)}
 GROUPS = [(s, n) for s in "ABCD" for n in range(1 if s == "A" else 6, 9)]
 INDICES = range(300)
@@ -32,9 +26,10 @@ def check(condition, message):
         raise ValueError(message)
 
 
-def read(name, keys):
-    raw = (ROOT / name).read_bytes()
-    check(hashlib.sha256(raw).hexdigest() == FILES[name], f"Checksum mismatch: {name}")
+def read(directory, name, keys, checksums):
+    raw = (directory / name).read_bytes()
+    if checksums is not None:
+        check(hashlib.sha256(raw).hexdigest() == checksums.get(name), f"Missing or mismatched checksum: {name}")
     if name.endswith(".gz"):
         raw = gzip.decompress(raw)
     rows = {}
@@ -117,10 +112,22 @@ def p95(rows, field, digits=2):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input-dir", type=Path, required=True,
+                        help="Directory with workloads.csv, rounds.csv and timings.csv.gz")
+    parser.add_argument("--checksums", type=Path, help="Optional SHA256SUMS listing all three files by basename")
+    args = parser.parse_args()
+    checksums = None
+    if args.checksums:
+        checksums = {}
+        for line in args.checksums.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                digest, name = line.split(maxsplit=1)
+                checksums[name.lstrip("*")] = digest
     keys = ("scenario", "stage", "repeat")
-    workloads = read("workloads.csv", ("scenario", "index"))
-    rounds = read("rounds.csv", keys)
-    timings = read("timings.csv.gz", (*keys, "index"))
+    workloads = read(args.input_dir, "workloads.csv", ("scenario", "index"), checksums)
+    rounds = read(args.input_dir, "rounds.csv", keys, checksums)
+    timings = read(args.input_dir, "timings.csv.gz", (*keys, "index"), checksums)
     check_workloads(workloads)
     check(len(rounds) == len(GROUPS) * len(REPEATS), "Unexpected number of rounds")
     check(len(timings) == len(rounds) * len(INDICES), "Unexpected number of timings")

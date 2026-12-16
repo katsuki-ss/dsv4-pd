@@ -1,4 +1,4 @@
-"""Rescore the published long-QA answer sheet or completed format_client.py captures."""
+"""Rescore a local long-QA answer sheet or completed format_client.py captures."""
 import argparse
 import csv
 import gzip
@@ -71,7 +71,9 @@ def report(groups, cases):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--captures", nargs="+", type=Path, help="Completed format_client.py output directories")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--captures", nargs="+", type=Path, help="Completed format_client.py output directories")
+    inputs.add_argument("--answers", type=Path, help="Gzipped CSV answer sheet for mx, mxh16, nv and h16")
     args = parser.parse_args()
     cases = frozen(DATA / "large-manifest.json", HOLDOUT_SHA)
     groups = {}
@@ -82,7 +84,7 @@ if __name__ == "__main__":
             require(arm not in groups, f"{arm}: duplicate arm")
             groups[arm] = rows
     else:
-        with gzip.open(ROOT / "results/longqa-four.csv.gz", "rt", encoding="utf-8", newline="") as source:
+        with gzip.open(args.answers, "rt", encoding="utf-8", newline="") as source:
             for row in csv.DictReader(source):
                 groups.setdefault(row["arm"], []).append(row)
         require(set(groups) == {"mx", "mxh16", "nv", "h16"}, "Missing archived arm")
